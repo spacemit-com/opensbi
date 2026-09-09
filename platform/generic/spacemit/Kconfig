@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+config SPACEMIT_K3_CPPC_RPMI
+	bool "Spacemit K3 platform-local RPMI CPPC driver"
+	depends on PLATFORM_SPACEMIT_K3 && FDT_MAILBOX && RPMI_MAILBOX
+	select FDT_CPPC
+	default n
+	help
+	  Platform-local port of the RPMI CPPC driver for Spacemit K3.
+	  Derives DELIVERED_PERF_COUNTER from the real CPU frequency read
+	  from K3 clock registers instead of the RPMI CPPC service.
