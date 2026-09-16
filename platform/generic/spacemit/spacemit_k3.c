@@ -22,6 +22,9 @@
 #include <sbi/sbi_timer.h>
 #include <sbi/sbi_trap_ldst.h>
 #include <sbi_utils/fdt/fdt_helper.h>
+#include <sbi_utils/gpio/fdt_gpio_spacemit.h>
+#include <sbi_utils/gpio/gpio_spacemit.h>
+#include <sbi_utils/irqchip/imsic.h>
 #include <spacemit/spacemit_config.h>
 #include <sbi_utils/cache/cache.h>
 #include <sbi_utils/cci/cci.h>
@@ -383,7 +386,18 @@ static int spacemit_k3_post_fdt_fixup(void *fdt, const struct fdt_match *match)
 		}
 	}
 
+#if defined(CONFIG_PLATFORM_GPIO_DISPATCHER)
+	/*
+	 * Runs on every HART after the irqchip init. Parsing is idempotent,
+	 * and registering the dispatcher on each HART enables the EIID
+	 * locally so any HART can take the interrupt.
+	 */
+	fdt_gpio_spacemit_parse(fdt);
+	return imsic_register_ext_irq(GPIO_SPACEMIT_DISPATCH_EIID,
+				      gpio_spacemit_handle_irq);
+#else
 	return 0;
+#endif
 }
 
 static int spacemit_k3_final_init(bool cold_boot, void *fdt, const struct fdt_match *match)
@@ -724,6 +738,32 @@ static int spacemit_k3_vendor_ext_provider(long funcid,
 	(void)out;
 
 	switch (funcid) {
+#if defined(CONFIG_PLATFORM_GPIO_DISPATCHER)
+	case GPIO_SBI_REGISTER_ROUTE:
+		if ((regs->a0 & ~0xffffffffUL) ||
+		    (regs->a1 & ~0xffffUL) ||
+		    (regs->a2 & ~0xffffUL) ||
+		    (regs->a3 & ~0xffffffffUL) ||
+		    regs->a3 < GPIO_IRQ_RISING ||
+		    regs->a3 > GPIO_IRQ_BOTH)
+			return SBI_EINVAL;
+		return gpio_spacemit_register_route((u32)regs->a0,
+						    (u16)regs->a1,
+						    (u16)regs->a2,
+						    (u32)regs->a3);
+	case GPIO_SBI_UNREGISTER_ROUTE:
+		if (regs->a0 & ~0xffffffffUL)
+			return SBI_EINVAL;
+		return gpio_spacemit_unregister_route((u32)regs->a0);
+	case GPIO_SBI_UPDATE_ROUTE:
+		if ((regs->a0 & ~0xffffffffUL) ||
+		    (regs->a1 & ~0xffffUL) ||
+		    (regs->a2 & ~0xffffUL))
+			return SBI_EINVAL;
+		return gpio_spacemit_update_route((u32)regs->a0,
+						  (u16)regs->a1,
+						  (u16)regs->a2);
+#endif
 	default:
 		return SBI_ENOTSUPP;
 	}

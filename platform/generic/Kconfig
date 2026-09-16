@@ -78,6 +78,18 @@ if PLATFORM_SPACEMIT_K3
 		bool "Spacemit K3 board fpag"
 		default n
 
+	config PLATFORM_GPIO_DISPATCHER
+		bool "M-mode GPIO interrupt dispatcher"
+		depends on FDT_IRQCHIP_APLIC && FDT_IRQCHIP_IMSIC
+		select FDT_GPIO_SPACEMIT
+		select SBI_ECALL_VENDOR
+		default n
+		help
+			Dispatch M-mode K3 GPIO interrupts per pin to registered
+			S-mode IMSIC files through the platform GPIO SBI
+			extension. Requires the firmware DT to reserve the
+			GPIO interrupt source for M-mode.
+
 	config FIT_SIGNATURE
 		bool "Enable signature build for FIT Images"
 		default n
