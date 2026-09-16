@@ -402,6 +402,21 @@ static int spacemit_k3_emulate_store(int wlen, unsigned long addr,
 	return 0;
 }
 
+static int spacemit_k3_vendor_ext_provider(long funcid,
+				    struct sbi_trap_regs *regs,
+				    struct sbi_ecall_return *out,
+				    const struct fdt_match *match)
+{
+	(void)regs;
+	(void)match;
+	(void)out;
+
+	switch (funcid) {
+	default:
+		return SBI_ENOTSUPP;
+	}
+}
+
 const struct platform_override spacemit_k3 = {
 	.match_table = spacemit_k3_mach,
 	.early_init = spacemit_k3_early_init,
@@ -409,4 +424,5 @@ const struct platform_override spacemit_k3 = {
 	.cold_boot_allowed = spacemit_k3_cold_boot_allowed,
 	.emulate_load = spacemit_k3_emulate_load,
 	.emulate_store = spacemit_k3_emulate_store,
+	.vendor_ext_provider = spacemit_k3_vendor_ext_provider,
 };
