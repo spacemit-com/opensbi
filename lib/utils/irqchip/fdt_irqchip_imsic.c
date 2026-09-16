@@ -46,6 +46,15 @@ static int irqchip_imsic_update_hartid_table(const void *fdt, int nodeoff,
 
 		switch (hwirq) {
 		case IRQ_M_EXT:
+			if (!id->targets_mmode)
+				break;
+			err = imsic_map_hartid_to_data(hartid, id, i / 2);
+			if (err)
+				return err;
+			break;
+		case IRQ_S_EXT:
+			if (id->targets_mmode)
+				break;
 			err = imsic_map_hartid_to_data(hartid, id, i / 2);
 			if (err)
 				return err;
@@ -69,7 +78,7 @@ static int irqchip_imsic_cold_init(const void *fdt, int nodeoff,
 		return SBI_ENOMEM;
 
 	rc = fdt_parse_imsic_node(fdt, nodeoff, id);
-	if (rc || !id->targets_mmode)
+	if (rc)
 		goto fail_free_data;
 
 	rc = imsic_cold_irqchip_init(id);
@@ -79,7 +88,8 @@ static int irqchip_imsic_cold_init(const void *fdt, int nodeoff,
 	rc = irqchip_imsic_update_hartid_table(fdt, nodeoff, id);
 	if (rc)
 		goto fail_free_data;
-
+	if (!id->targets_mmode)
+		sbi_free(id);
 	return 0;
 
 fail_free_data:

@@ -17,6 +17,7 @@
 #include <sbi/sbi_ipi.h>
 #include <sbi/sbi_irqchip.h>
 #include <sbi/sbi_error.h>
+#include <sbi/sbi_hart.h>
 #include <sbi/sbi_scratch.h>
 #include <sbi_utils/irqchip/imsic.h>
 
@@ -53,6 +54,13 @@
 #define IMSIC_ENABLE_EITHRESHOLD	0
 
 #define IMSIC_IPI_ID			1
+
+/* External interrupt identities a platform may register a handler for. */
+#define IMSIC_EXT_IRQ_MAX		16
+
+static void (*imsic_ext_irq_handlers[IMSIC_EXT_IRQ_MAX])(void) = {
+	[IMSIC_IPI_ID] = sbi_ipi_process,
+};
 
 #define imsic_csr_write(__c, __v)	\
 do { \
@@ -96,9 +104,70 @@ static unsigned long imsic_file_offset;
 #define imsic_set_hart_file(__scratch, __file)				\
 	sbi_scratch_write_type((__scratch), long, imsic_file_offset, (__file))
 
+static unsigned long imsic_sfile_offset;
+#define imsic_get_hart_sfile(__scratch)					\
+	sbi_scratch_read_type((__scratch), long, imsic_sfile_offset)
+#define imsic_set_hart_sfile(__scratch, __base)				\
+	sbi_scratch_write_type((__scratch), long, imsic_sfile_offset, (__base))
+
+static unsigned long imsic_sfile_num_ids_offset;
+#define imsic_get_hart_sfile_num_ids(__scratch)				\
+	sbi_scratch_read_type((__scratch), long, imsic_sfile_num_ids_offset)
+#define imsic_set_hart_sfile_num_ids(__scratch, __num_ids)		\
+	sbi_scratch_write_type((__scratch), long,			\
+			       imsic_sfile_num_ids_offset, (__num_ids))
+
+/* Record the target HART S-file base of a S-mode IMSIC topology. */
+static int imsic_map_hartid_to_sfile(u32 hartid, struct imsic_data *imsic,
+				     int file)
+{
+	struct sbi_scratch *scratch;
+	struct imsic_regs *regs;
+	unsigned long aperture, reloff;
+	int reg_idx;
+
+	if (!imsic || !imsic_sfile_offset || !imsic_sfile_num_ids_offset ||
+	    file < 0)
+		return SBI_EINVAL;
+
+	scratch = sbi_hartid_to_scratch(hartid);
+	if (!scratch)
+		return 0;
+
+	/*
+	 * Per-Guest aperture is (1 << guest_index_bits) pages. If the
+	 * shift/multiply wraps, aperture becomes zero and the overflow
+	 * division below would divide by zero. imsic_data_check() still
+	 * admits guest_index_bits == BITS_PER_LONG - IMSIC_MMIO_PAGE_SHIFT,
+	 * which already wraps, so enforce the strict bound here.
+	 */
+	if (imsic->guest_index_bits >= BITS_PER_LONG - IMSIC_MMIO_PAGE_SHIFT)
+		return SBI_EINVAL;
+	aperture = (1UL << imsic->guest_index_bits) * IMSIC_MMIO_PAGE_SZ;
+	if ((unsigned long)file > (~0UL / aperture))
+		return SBI_EINVAL;
+	reloff = file * aperture;
+	for (reg_idx = 0; reg_idx < IMSIC_MAX_REGS; reg_idx++) {
+		regs = &imsic->regs[reg_idx];
+		if (!regs->size || regs->size > reloff)
+			break;
+		reloff -= regs->size;
+	}
+	if (reg_idx >= IMSIC_MAX_REGS || !regs->size || reloff >= regs->size ||
+	    regs->addr > ~0UL - reloff)
+		return SBI_EINVAL;
+
+	imsic_set_hart_sfile(scratch, regs->addr + reloff);
+	imsic_set_hart_sfile_num_ids(scratch, imsic->num_ids);
+	return 0;
+}
+
 int imsic_map_hartid_to_data(u32 hartid, struct imsic_data *imsic, int file)
 {
 	struct sbi_scratch *scratch;
+
+	if (imsic && !imsic->targets_mmode)
+		return imsic_map_hartid_to_sfile(hartid, imsic, file);
 
 	if (!imsic || !imsic->targets_mmode)
 		return SBI_EINVAL;
@@ -152,17 +221,13 @@ static int imsic_external_irqfn(void)
 	ulong mirq;
 
 	while ((mirq = csr_swap(CSR_MTOPEI, 0))) {
-		mirq = (mirq >> IMSIC_TOPEI_ID_SHIFT);
+		mirq = ((mirq >> IMSIC_TOPEI_ID_SHIFT) & IMSIC_TOPEI_ID_MASK);
 
-		switch (mirq) {
-		case IMSIC_IPI_ID:
-			sbi_ipi_process();
-			break;
-		default:
+		if (mirq < IMSIC_EXT_IRQ_MAX && imsic_ext_irq_handlers[mirq])
+			imsic_ext_irq_handlers[mirq]();
+		else
 			sbi_printf("%s: unhandled IRQ%d\n",
 				   __func__, (u32)mirq);
-			break;
-		}
 	}
 
 	return 0;
@@ -359,9 +424,22 @@ int imsic_cold_irqchip_init(struct imsic_data *imsic)
 	if (rc)
 		return rc;
 
-	/* We only initialize M-mode IMSIC */
-	if (!imsic->targets_mmode)
-		return SBI_EINVAL;
+	if (!imsic->targets_mmode) {
+		/* Only record the per-HART S-file mapping; the S-mode
+		 * IMSIC itself belongs to the payload. */
+		if (!imsic_sfile_offset) {
+			imsic_sfile_offset = sbi_scratch_alloc_type_offset(long);
+			if (!imsic_sfile_offset)
+				return SBI_ENOMEM;
+		}
+		if (!imsic_sfile_num_ids_offset) {
+			imsic_sfile_num_ids_offset =
+					sbi_scratch_alloc_type_offset(long);
+			if (!imsic_sfile_num_ids_offset)
+				return SBI_ENOMEM;
+		}
+		return 0;
+	}
 
 	/* Allocate scratch space pointer */
 	if (!imsic_ptr_offset) {
@@ -396,4 +474,79 @@ int imsic_cold_irqchip_init(struct imsic_data *imsic)
 	sbi_ipi_set_device(&imsic_ipi_device);
 
 	return 0;
+}
+
+static int imsic_irq_send_validate(u32 hartid, u32 eiid,
+				   unsigned long *out_sfile_base)
+{
+	struct sbi_scratch *scratch;
+	unsigned long sfile_base, sfile_num_ids;
+
+	/*
+	 * No S-mode IMSIC topology was parsed at cold init: the injection
+	 * backend is not available at all, which is distinct from a bad
+	 * target parameter below.
+	 */
+	if (!imsic_sfile_offset || !imsic_sfile_num_ids_offset)
+		return SBI_ENOTSUPP;
+
+	if (!sbi_hartid_valid(hartid))
+		return SBI_EINVAL;
+
+	scratch = sbi_hartid_to_scratch(hartid);
+	if (!scratch)
+		return SBI_EINVAL;
+
+	/* Target HART must have an initialized, page-aligned S-file */
+	sfile_num_ids = imsic_get_hart_sfile_num_ids(scratch);
+	sfile_base = imsic_get_hart_sfile(scratch);
+	if (!sfile_num_ids || !sfile_base ||
+	    (sfile_base & (IMSIC_MMIO_PAGE_SZ - 1)) || eiid == 0 ||
+	    sfile_num_ids < eiid)
+		return SBI_EINVAL;
+
+	if (out_sfile_base)
+		*out_sfile_base = sfile_base;
+
+	return SBI_OK;
+}
+
+int imsic_irq_send(u32 hartid, u32 eiid)
+{
+	unsigned long sfile_base;
+	int rc;
+
+	rc = imsic_irq_send_validate(hartid, eiid, &sfile_base);
+	if (rc)
+		return rc;
+
+	writel_relaxed(eiid, (void *)sfile_base);
+	return SBI_OK;
+}
+
+int imsic_irq_send_check(u32 hartid, u32 eiid)
+{
+	return imsic_irq_send_validate(hartid, eiid, NULL);
+}
+
+int imsic_register_ext_irq(u32 eiid, void (*handler)(void))
+{
+	struct imsic_data *imsic = imsic_get_data(current_hartindex());
+
+	if (!handler || !eiid || eiid >= IMSIC_EXT_IRQ_MAX)
+		return SBI_EINVAL;
+	if (!imsic || imsic->num_ids < eiid)
+		return SBI_EINVAL;
+	/* Several HARTs may register the same handler. */
+	if (imsic_ext_irq_handlers[eiid] &&
+	    imsic_ext_irq_handlers[eiid] != handler)
+		return SBI_EALREADY;
+
+	imsic_ext_irq_handlers[eiid] = handler;
+
+	/* Clear a stale pending bit, then enable the EIID on this HART. */
+	imsic_local_eix_update(eiid, 1, true, false);
+	imsic_local_eix_update(eiid, 1, false, true);
+
+	return SBI_OK;
 }

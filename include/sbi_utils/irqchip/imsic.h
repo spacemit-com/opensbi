@@ -11,6 +11,7 @@
 #ifndef __IRQCHIP_IMSIC_H__
 #define __IRQCHIP_IMSIC_H__
 
+#include <sbi/sbi_error.h>
 #include <sbi/sbi_types.h>
 
 #define IMSIC_MMIO_PAGE_SHIFT		12
@@ -47,11 +48,30 @@ int imsic_data_check(struct imsic_data *imsic);
 
 int imsic_cold_irqchip_init(struct imsic_data *imsic);
 
+int imsic_irq_send(u32 hartid, u32 eiid);
+
+int imsic_irq_send_check(u32 hartid, u32 eiid);
+
+/* Register a handler for an external interrupt identity, and enable that EIID
+ * on the calling HART. The same handler may be registered by several HARTs so
+ * every one of them can take the interrupt. Must be called after the IMSIC
+ * irqchip init; the per-HART init clears all EIIDs beforehand. */
+int imsic_register_ext_irq(u32 eiid, void (*handler)(void));
+
 #else
 
 static inline void imsic_local_irqchip_init(void) { }
 
 static inline int imsic_data_check(struct imsic_data *imsic) { return 0; }
+
+static inline int imsic_irq_send(u32 hartid, u32 eiid) { return SBI_ENOTSUPP; }
+
+static inline int imsic_irq_send_check(u32 hartid, u32 eiid) { return SBI_ENOTSUPP; }
+
+static inline int imsic_register_ext_irq(u32 eiid, void (*handler)(void))
+{
+	return SBI_ENOTSUPP;
+}
 
 #endif
 
