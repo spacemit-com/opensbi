@@ -8,6 +8,7 @@
  *   Anup Patel <anup.patel@wdc.com>
  */
 
+#include <sbi/riscv_barrier.h>
 #include <sbi/riscv_io.h>
 #include <sbi/sbi_console.h>
 #include <sbi/sbi_domain.h>
@@ -115,6 +116,58 @@
 #define APLIC_DISABLE_ITHRESHOLD	1
 #define APLIC_ENABLE_ITHRESHOLD		0
 
+static struct aplic_data *aplic_instance;
+
+int aplic_source_disable(u32 source)
+{
+	struct aplic_data *aplic = aplic_instance;
+
+	if (!aplic || !source || source > aplic->num_source)
+		return SBI_EINVAL;
+	writel(source, (void *)(aplic->addr + APLIC_CLRIENUM));
+	mb();
+	return SBI_OK;
+}
+
+int aplic_source_configure_msi(u32 source, u32 hart_idx, u32 eiid)
+{
+	struct aplic_data *aplic = aplic_instance;
+	u32 sourcecfg;
+
+	if (!aplic || !source || source > aplic->num_source ||
+	    !aplic->targets_mmode)
+		return SBI_EINVAL;
+	sourcecfg = readl((void *)(aplic->addr + APLIC_SOURCECFG_BASE +
+			(source - 1) * sizeof(u32)));
+	if (sourcecfg & APLIC_SOURCECFG_D)
+		return SBI_EINVAL;
+	writel(APLIC_SOURCECFG_SM_LEVEL_HIGH,
+	       (void *)(aplic->addr + APLIC_SOURCECFG_BASE +
+			(source - 1) * sizeof(u32)));
+	/* MSI target: HART index plus the EIID injected into its S-file. */
+	writel((hart_idx << APLIC_TARGET_HART_IDX_SHIFT) | eiid,
+	       (void *)(aplic->addr + APLIC_TARGET_BASE +
+			(source - 1) * sizeof(u32)));
+	writel(APLIC_DOMAINCFG_DM | APLIC_DOMAINCFG_IE,
+	       (void *)(aplic->addr + APLIC_DOMAINCFG));
+	mb();
+	return SBI_OK;
+}
+
+int aplic_source_enable(u32 source)
+{
+	struct aplic_data *aplic = aplic_instance;
+	u32 setie;
+
+	if (!aplic || !source || source > aplic->num_source)
+		return SBI_EINVAL;
+	writel(source, (void *)(aplic->addr + APLIC_SETIENUM));
+	mb();
+	setie = readl((void *)(aplic->addr + APLIC_SETIE_BASE +
+			(source / 32) * sizeof(u32)));
+	return (setie & BIT(source % 32)) ? SBI_OK : SBI_EIO;
+}
+
 static void aplic_writel_msicfg(struct aplic_msicfg_data *msicfg,
 				void *msicfgaddr, void *msicfgaddrH)
 {
@@ -195,6 +248,10 @@ int aplic_cold_irqchip_init(struct aplic_data *aplic)
 	for (i = 0; i <= aplic->num_source; i += 32)
 		writel(-1U, (void *)(aplic->addr + APLIC_CLRIE_BASE +
 				     (i / 32) * sizeof(u32)));
+
+	if (aplic_instance)
+		return SBI_EALREADY;
+	aplic_instance = aplic;
 
 	/* Set interrupt type and priority for all interrupts */
 	for (i = 1; i <= aplic->num_source; i++) {

@@ -47,5 +47,8 @@ struct aplic_data {
 };
 
 int aplic_cold_irqchip_init(struct aplic_data *aplic);
+int aplic_source_disable(u32 source);
+int aplic_source_enable(u32 source);
+int aplic_source_configure_msi(u32 source, u32 hart_idx, u32 eiid);
 
 #endif
