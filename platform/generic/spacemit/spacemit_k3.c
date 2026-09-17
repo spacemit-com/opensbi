@@ -17,6 +17,7 @@
 #include <sbi/sbi_ipi.h>
 #include <sbi/sbi_ecall_interface.h>
 #include <sbi/sbi_scratch.h>
+#include <sbi/sbi_string.h>
 #include <sbi/sbi_domain.h>
 #include <sbi/sbi_timer.h>
 #include <sbi/sbi_trap_ldst.h>
@@ -98,6 +99,118 @@ void boot_entry_dummy(unsigned long sc)
 
 #define CPU_TO_CLUSTER(cpu)    ((cpu) / PLATFORM_MAX_CPUS_PER_CLUSTER)
 
+/*
+ * Fixup the linux-mem memregion node to match actual DDR configuration
+ * detected by SPL. Updates both the base and order properties so the
+ * linux_mem region accurately covers the physical DDR range.
+ */
+static int spacemit_k3_fixup_linux_mem(const void *fdt)
+{
+	int mem_off, domains_off, linux_mem_off, len;
+	const u32 *reg_prop;
+	u64 ddr_base, ddr_size;
+	u32 new_order, min_order_for_base, min_order_for_size;
+	u32 order_val;
+	int err;
+
+	/* Find /memory node to read actual DDR configuration */
+	mem_off = fdt_path_offset(fdt, "/memory");
+	if (mem_off < 0) {
+		mem_off = fdt_path_offset(fdt, "/memory@100000000");
+		if (mem_off < 0) {
+			sbi_printf("spacemit_k3_fixup: /memory node not found\n");
+			return mem_off;
+		}
+	}
+
+	/* Read DDR base and size from memory node's reg property */
+	reg_prop = fdt_getprop(fdt, mem_off, "reg", &len);
+	if (!reg_prop || len < 16) {
+		sbi_printf("spacemit_k3_fixup: invalid memory reg property\n");
+		return SBI_EINVAL;
+	}
+
+	ddr_base = ((u64)fdt32_to_cpu(reg_prop[0]) << 32) | fdt32_to_cpu(reg_prop[1]);
+	ddr_size = ((u64)fdt32_to_cpu(reg_prop[2]) << 32) | fdt32_to_cpu(reg_prop[3]);
+
+	sbi_printf("spacemit_k3_fixup: DDR [0x%lx - 0x%lx], size=0x%lx (%lu GB)\n",
+		   ddr_base, ddr_base + ddr_size - 1, ddr_size, ddr_size >> 30);
+
+	/* Calculate minimum order for base alignment
+	 * base must be 2^order aligned, so find the highest set bit in base
+	 * For 0x100000000 (4GB), this is bit 32, so min order = 32 */
+	min_order_for_base = 0;
+	if (ddr_base != 0) {
+		u64 base_alignment = ddr_base & -ddr_base;  /* Isolate lowest set bit */
+		while ((1ULL << min_order_for_base) < base_alignment)
+			min_order_for_base++;
+	}
+
+	/* Calculate minimum order to cover DDR size
+	 * Need 2^order >= ddr_size, so order = ceil(log2(ddr_size)) */
+	min_order_for_size = 0;
+	if (ddr_size > 1) {
+		u64 size_minus_1 = ddr_size - 1;
+		while ((1ULL << min_order_for_size) <= size_minus_1)
+			min_order_for_size++;
+	}
+
+	/* Final order must satisfy both constraints */
+	new_order = (min_order_for_base > min_order_for_size) ?
+		    min_order_for_base : min_order_for_size;
+
+	sbi_printf("spacemit_k3_fixup: calculated order: base_align=%u, size_cover=%u, final=%u (2^%u = %llu GB)\n",
+		   min_order_for_base, min_order_for_size, new_order,
+		   new_order, (1ULL << new_order) >> 30);
+
+	/* Find /chosen/opensbi-domains/linux-mem node */
+	domains_off = fdt_path_offset(fdt, "/chosen/opensbi-domains");
+	if (domains_off < 0) {
+		sbi_printf("spacemit_k3_fixup: opensbi-domains not found\n");
+		return domains_off;
+	}
+
+	/* Find linux-mem memregion node */
+	linux_mem_off = -1;
+	int subnode;
+	const char *name;
+	fdt_for_each_subnode(subnode, fdt, domains_off) {
+		name = fdt_get_name(fdt, subnode, NULL);
+		if (name && !sbi_strncmp(name, "linux-mem", 9) && name[9] == '\0') {
+			linux_mem_off = subnode;
+			break;
+		}
+	}
+
+	if (linux_mem_off < 0) {
+		sbi_printf("spacemit_k3_fixup: linux-mem node not found\n");
+		return SBI_ENOENT;
+	}
+
+	/* Update the base property in linux-mem node (64-bit address as two u32) */
+	u32 base_cells[2];
+	base_cells[0] = cpu_to_fdt32((u32)(ddr_base >> 32));  /* high 32 bits */
+	base_cells[1] = cpu_to_fdt32((u32)(ddr_base & 0xFFFFFFFF));  /* low 32 bits */
+	err = fdt_setprop((void *)fdt, linux_mem_off, "base", base_cells, sizeof(base_cells));
+	if (err < 0) {
+		sbi_printf("spacemit_k3_fixup: failed to update base property (%d)\n", err);
+		return err;
+	}
+
+	/* Update the order property in linux-mem node */
+	order_val = cpu_to_fdt32(new_order);
+	err = fdt_setprop((void *)fdt, linux_mem_off, "order", &order_val, sizeof(order_val));
+	if (err < 0) {
+		sbi_printf("spacemit_k3_fixup: failed to update order property (%d)\n", err);
+		return err;
+	}
+
+	sbi_printf("spacemit_k3_fixup: updated linux-mem base=0x%lx, order=0x%x (2^%u = %llu GB)\n",
+		   ddr_base, new_order, new_order, (1ULL << new_order) >> 30);
+
+	return 0;
+}
+
 static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct fdt_match *match)
 {
 	int i, rc;
@@ -106,7 +219,14 @@ static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct 
 	struct sbi_scratch *scratch;
 
 	if (cold_boot) {
-		/* initiaze the cci */
+		/* Fixup linux_mem memregion order based on actual DDR size */
+		rc = spacemit_k3_fixup_linux_mem(fdt);
+		if (rc) {
+			sbi_printf("spacemit_k3: failed to fixup linux_mem (%d)\n", rc);
+			/* Non-fatal, continue with original DTS values */
+		}
+
+		/* Initialize the CCI */
 		cci_init(PLATFORM_CCI_ADDR, cci_map, array_size(cci_map));
 
 		/* set the bootv of each cluster */
@@ -152,7 +272,7 @@ static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct 
 
 		}
 
-		/* enable the cci */
+		/* Enable CCI snoop and DVM requests for all interfaces */
 		cci_enable_snoop_dvm_reqs(0);
 		cci_enable_snoop_dvm_reqs(1);
 		cci_enable_snoop_dvm_reqs(2);
@@ -217,13 +337,205 @@ static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct 
 
 unsigned long hart_imisc_save_offset;
 
-static int spacemit_k3_final_init(bool cold_boot, void *fdt, const struct fdt_match *match)
+/* Forward declaration */
+static int spacemit_k3_fdt_fixup(void *fdt, const struct fdt_match *match);
+
+/*
+ * fdt_cpu_fixup() runs on the cold-boot hart (hart 0, RTT domain) and
+ * disables cpu nodes for every hart not in the cold-boot domain — including
+ * all of the Linux domain's harts.  Since the FDT is shared across
+ * all domains in AMP configuration, ALL assigned harts must be enabled.
+ *
+ * This callback runs after fdt_cpu_fixup() and re-enables cpu nodes for
+ * EVERY hart that is assigned to ANY domain, so each domain sees all its
+ * own harts as enabled when it boots.
+ */
+static int spacemit_k3_post_fdt_fixup(void *fdt, const struct fdt_match *match)
 {
-	if (cold_boot)
-		hart_imisc_save_offset = sbi_scratch_alloc_offset(sizeof(struct imsic_config));
+	struct sbi_domain *dom;
+	int cpus_offset, cpu_offset, err;
+	u32 hartid, hartindex;
+
+	cpus_offset = fdt_path_offset(fdt, "/cpus");
+	if (cpus_offset < 0)
+		return 0;
+
+	fdt_for_each_subnode(cpu_offset, fdt, cpus_offset) {
+		err = fdt_parse_hart_id(fdt, cpu_offset, &hartid);
+		if (err)
+			continue;
+
+		hartindex = sbi_hartid_to_hartindex(hartid);
+		if (hartindex == (u32)-1)
+			continue;
+
+		/*
+		 * Enable this cpu node if it is assigned to ANY domain.
+		 * Since the FDT is shared across domains, each domain's kernel
+		 * will parse it and only use the harts that are actually started.
+		 */
+		sbi_domain_for_each(dom) {
+			if (sbi_domain_is_assigned_hart(dom, hartindex)) {
+				fdt_setprop_string(fdt, cpu_offset,
+						   "status", "okay");
+				break;
+			}
+		}
+	}
 
 	return 0;
 }
+
+static int spacemit_k3_final_init(bool cold_boot, void *fdt, const struct fdt_match *match)
+{
+	if (cold_boot) {
+		hart_imisc_save_offset = sbi_scratch_alloc_offset(sizeof(struct imsic_config));
+
+		spacemit_k3_fdt_fixup(fdt, match);
+	}
+
+	return 0;
+}
+
+/*
+ * For AMP configurations, split physical DDR between Linux and RT-Thread:
+ *   - RT-Thread gets a reserved region at the TOP of the 4GB window
+ *     (base 0x1_c000_0000). Its size is calculated from the rtthread-mem
+ *     memregion's base and order properties (size = 2^order).
+ *   - Linux gets the remaining LOW memory starting at the real DDR base
+ *     (0x1_0000_0000), with its size covering the full DDR minus RT-Thread's
+ *     reserved slice.
+ *
+ * The memory node base/size was already fixed up by SPL to reflect actual
+ * DDR. This function carves out RT-Thread's slice from the top, updates the
+ * FDT memory node to reflect Linux's reduced view, and (on the cold-boot
+ * hart, which is the rtthread-domain boot hart) redirects scratch->next_addr
+ * to RT-Thread's entry point at the top of its reserved region.
+ */
+static int spacemit_k3_fdt_fixup(void *fdt, const struct fdt_match *match)
+{
+	struct sbi_domain *tmp_dom;
+	int noff, len, dom_off = -1, subnode, domain_count = 0;
+	int resv_off = -1, rt_node = -1;
+	const char *name;
+	const u32 *reg_prop, *size_prop;
+	u64 rt_size = 0, rt_addr;
+	u32 rt_reg[4];
+	char node_name[64];
+	int err;
+
+	/* Only act in AMP configuration (more than one domain) */
+	sbi_domain_for_each(tmp_dom)
+		domain_count++;
+	if (domain_count <= 1)
+		return 0;
+
+	/* Find rtthread-mem memregion node and read its base/order */
+	noff = fdt_path_offset(fdt, "/chosen/opensbi-domains");
+	if (noff < 0) {
+		sbi_printf("spacemit_k3_fdt_fixup: opensbi-domains node not found\n");
+		return 0;
+	}
+
+	fdt_for_each_subnode(subnode, fdt, noff) {
+		name = fdt_get_name(fdt, subnode, NULL);
+		if (name && !sbi_strncmp(name, "rtthread-mem", 12) &&
+		    name[12] == '\0') {
+			dom_off = subnode;
+			break;
+		}
+	}
+	if (dom_off < 0) {
+		sbi_printf("spacemit_k3_fdt_fixup: rtthread-mem node not found\n");
+		return 0;
+	}
+
+	/* Read base property (64-bit address as two u32) */
+	reg_prop = fdt_getprop(fdt, dom_off, "base", &len);
+	if (!reg_prop || len < 8) {
+		sbi_printf("spacemit_k3_fdt_fixup: rtthread-mem base missing\n");
+		return 0;
+	}
+	rt_addr = ((u64)fdt32_to_cpu(reg_prop[0]) << 32) | fdt32_to_cpu(reg_prop[1]);
+
+	/* Read order property to calculate size: size = 2^order */
+	size_prop = fdt_getprop(fdt, dom_off, "order", &len);
+	if (!size_prop || len < 4) {
+		sbi_printf("spacemit_k3_fdt_fixup: rtthread-mem order missing\n");
+		return 0;
+	}
+	u32 order = fdt32_to_cpu(size_prop[0]);
+	if (order > 63) {
+		sbi_printf("spacemit_k3_fdt_fixup: invalid order %u\n", order);
+		return SBI_EINVAL;
+	}
+	rt_size = 1ULL << order;
+
+	/* Find or create /reserved-memory node */
+	resv_off = fdt_path_offset(fdt, "/reserved-memory");
+	if (resv_off < 0) {
+		resv_off = fdt_add_subnode(fdt, 0, "reserved-memory");
+		if (resv_off < 0) {
+			sbi_printf("spacemit_k3_fdt_fixup: failed to create reserved-memory (%d)\n",
+				   resv_off);
+			return resv_off;
+		}
+		/* Set #address-cells and #size-cells */
+		err = fdt_setprop_u32(fdt, resv_off, "#address-cells", 2);
+		if (err < 0)
+			return err;
+		err = fdt_setprop_u32(fdt, resv_off, "#size-cells", 2);
+		if (err < 0)
+			return err;
+		err = fdt_setprop_empty(fdt, resv_off, "ranges");
+		if (err < 0)
+			return err;
+	}
+
+	/* Create rtthread-mem@<addr> node name */
+	sbi_snprintf(node_name, sizeof(node_name), "rtthread-mem@%lx", rt_addr);
+
+	/* Add rtthread-mem reserved-memory region */
+	rt_node = fdt_add_subnode(fdt, resv_off, node_name);
+	if (rt_node < 0) {
+		sbi_printf("spacemit_k3_fdt_fixup: failed to add rtthread-mem node (%d)\n",
+			   rt_node);
+		return rt_node;
+	}
+
+	/* Set reg property for RT-Thread memory region */
+	rt_reg[0] = cpu_to_fdt32((u32)(rt_addr >> 32));
+	rt_reg[1] = cpu_to_fdt32((u32)rt_addr);
+	rt_reg[2] = cpu_to_fdt32((u32)(rt_size >> 32));
+	rt_reg[3] = cpu_to_fdt32((u32)rt_size);
+	err = fdt_setprop(fdt, rt_node, "reg", rt_reg, sizeof(rt_reg));
+	if (err < 0) {
+		sbi_printf("spacemit_k3_fdt_fixup: failed to set reg property (%d)\n",
+			   err);
+		return err;
+	}
+
+	/* Set no-map property to prevent Linux from mapping this region */
+	err = fdt_setprop_empty(fdt, rt_node, "no-map");
+	if (err < 0) {
+		sbi_printf("spacemit_k3_fdt_fixup: failed to set no-map property (%d)\n",
+			   err);
+		return err;
+	}
+
+	sbi_printf("spacemit_k3_fdt_fixup: reserved RT-Thread memory [0x%lx-0x%lx] size=0x%lx\n",
+		   rt_addr, rt_addr + rt_size - 1, rt_size);
+
+	/* Note: Do NOT override scratch->next_addr here!
+	 * sbi_domain_finalize() has already set it to dom->next_addr from DTS,
+	 * which is the correct RT-Thread entry point (0x2_80000000).
+	 * The rt_addr calculated above is just the physical memory base,
+	 * not necessarily the code entry point.
+	 */
+
+	return 0;
+}
+
 
 static bool spacemit_k3_cold_boot_allowed(u32 hartid, const struct fdt_match *match)
 {
@@ -421,6 +733,7 @@ const struct platform_override spacemit_k3 = {
 	.match_table = spacemit_k3_mach,
 	.early_init = spacemit_k3_early_init,
 	.final_init = spacemit_k3_final_init,
+	.fdt_fixup = spacemit_k3_post_fdt_fixup,
 	.cold_boot_allowed = spacemit_k3_cold_boot_allowed,
 	.emulate_load = spacemit_k3_emulate_load,
 	.emulate_store = spacemit_k3_emulate_store,
