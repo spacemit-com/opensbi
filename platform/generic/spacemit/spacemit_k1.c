@@ -177,6 +177,12 @@ static int spacemit_k1_early_init(bool cold_boot, const struct fdt_match *match)
 						      SBI_DOMAIN_MEMREGION_M_RWX);
 		if (rc)
 			return rc;
+
+		rc = sbi_domain_root_add_memrange(DDRC_REGISTERS_PRESERVATION_BASE,
+						      DDRC_REGISTERS_PRESERVATION_SIZE, DDRC_REGISTERS_PRESERVATION_SIZE,
+						      SBI_DOMAIN_MEMREGION_M_RWX);
+		if (rc)
+			return rc;
 #endif
 	} else {
 #ifdef CONFIG_ARM_PSCI_SUPPORT
@@ -347,6 +353,25 @@ static unsigned long s_addr_to_pa(unsigned long addr)
 
 struct addr_range { unsigned long base, size; };
 
+/*
+ * True when [pa, pa + len) lies inside [base, base + size).
+ *
+ * Both bounds are compared by subtraction rather than by testing
+ * "pa >= base && pa + len <= base + size": pa is an S-mode supplied address
+ * and len a guest-controlled access width, so that form would wrap whenever
+ * pa sits near ULONG_MAX. Here the early pa < base check keeps the
+ * subtraction below in range, and len <= size - offset - which only runs
+ * once pa - base <= size has already been established - cannot wrap either.
+ */
+static bool range_contains(const struct addr_range *r, unsigned long pa,
+			   unsigned long len)
+{
+	if (pa < r->base)
+		return false;
+
+	return pa - r->base <= r->size && len <= r->size - (pa - r->base);
+}
+
 static const struct addr_range m_only_ranges[] = {
 	{ PMU_C0_CAPMP_IDLE_CFG1,  sizeof(u32) },
 	{ PMU_C0_CAPMP_IDLE_CFG0,  3 * sizeof(u32) },	/* PMU_C0_CAPMP_IDLE_CFG0, PMU_CAP_CORE0/1_IDLE_CFG */
@@ -360,11 +385,44 @@ static const struct addr_range m_only_ranges[] = {
 static bool pa_is_m_only(unsigned long pa, int len)
 {
 	for (int i = 0; i < array_size(m_only_ranges); i++) {
-		if (pa >= m_only_ranges[i].base &&
-		    pa + len <= m_only_ranges[i].base + m_only_ranges[i].size)
+		if (range_contains(&m_only_ranges[i], pa, len))
 			return true;
 	}
 	return false;
+}
+
+/*
+ * Allowlist of DDRC sub-ranges that spacemit_ddrbw.c accesses.
+ * Any DDRC address not covered here is denied.
+ */
+static const struct addr_range ddrc_allowed_ranges[] = {
+	/* MC_CONTROL_0: data width and burst length fields */
+	{ DDRC_MC_CONTROL_0_PADDR,   sizeof(u32) },
+	/* PERF_CNT_CONF0 + PERF_CNT_CONF1 (contiguous, counters 0-6 config) */
+	{ DDRC_PERF_CNT_CONF0_PADDR, DDRC_PERF_CNT_CONF_SIZE },
+	/* PERF_CNT_CTRL: global start/stop control */
+	{ DDRC_PERF_CNT_CTRL_PADDR,  sizeof(u32) },
+	/* PERF_CNT_BASE .. +6*4: seven counter value registers */
+	{ DDRC_PERF_CNT_DATA_PADDR,  DDRC_PERF_CNT_DATA_SIZE },
+	/* AXI bandwidth monitor (DTS base 0xc0058500, size 0x80) */
+	{ DDRC_AXI_MON_PADDR,        DDRC_AXI_MON_SIZE },
+};
+
+static bool pa_is_ddrc_allowed(unsigned long pa, int len)
+{
+	for (int i = 0; i < array_size(ddrc_allowed_ranges); i++) {
+		if (range_contains(&ddrc_allowed_ranges[i], pa, len))
+			return true;
+	}
+	return false;
+}
+
+static bool pa_is_pmu(unsigned long pa, int len)
+{
+	struct addr_range r = { REGISTER_PRESERVATION_BASE,
+				REGISTER_PRESERVATION_SIZE };
+
+	return range_contains(&r, pa, len);
 }
 
 static int spacemit_k1_emulate_load(int rlen, unsigned long addr,
@@ -372,9 +430,10 @@ static int spacemit_k1_emulate_load(int rlen, unsigned long addr,
 				    const struct fdt_match *match)
 {
 	unsigned long pa = s_addr_to_pa(addr);
+	bool in_pmu = pa_is_pmu(pa, rlen);
+	bool in_ddrc = pa_is_ddrc_allowed(pa, rlen);
 
-	if (!pa || pa < REGISTER_PRESERVATION_BASE ||
-	    pa + rlen > REGISTER_PRESERVATION_BASE + REGISTER_PRESERVATION_SIZE)
+	if (!pa || (!in_pmu && !in_ddrc))
 		return SBI_ENODEV;
 
 	if (pa_is_m_only(pa, rlen))
@@ -406,9 +465,10 @@ static int spacemit_k1_emulate_store(int wlen, unsigned long addr,
 				     const struct fdt_match *match)
 {
 	unsigned long pa = s_addr_to_pa(addr);
+	bool in_pmu = pa_is_pmu(pa, wlen);
+	bool in_ddrc = pa_is_ddrc_allowed(pa, wlen);
 
-	if (!pa || pa < REGISTER_PRESERVATION_BASE ||
-	    pa + wlen > REGISTER_PRESERVATION_BASE + REGISTER_PRESERVATION_SIZE)
+	if (!pa || (!in_pmu && !in_ddrc))
 		return SBI_ENODEV;
 
 	if (pa_is_m_only(pa, wlen))
