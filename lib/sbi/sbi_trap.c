@@ -308,17 +308,19 @@ struct sbi_trap_regs *sbi_trap_handler(struct sbi_trap_regs *regs)
 	case CAUSE_LOAD_ACCESS:
 		sbi_pmu_ctr_incr_fw(SBI_PMU_FW_ACCESS_LOAD);
 		rc = sbi_emulate_load_handler(mtval, mtval2, mtinst, regs);
-		if (!rc)
+		if (!rc) {
 			return regs;
-		msg = "load access fault emulation failed";
-		break;
+			break;
+		}
+		goto _default;
 	case CAUSE_STORE_ACCESS:
 		sbi_pmu_ctr_incr_fw(SBI_PMU_FW_ACCESS_STORE);
 		rc = sbi_emulate_store_handler(mtval, mtval2, mtinst, regs);
-		if (!rc)
+		if (!rc) {
 			return regs;
-		msg = "store access fault emulation failed";
-		break;
+			break;
+		}
+_default:
 	default:
 		/* If the trap came from S or U mode, redirect it there */
 		trap.epc = regs->mepc;
