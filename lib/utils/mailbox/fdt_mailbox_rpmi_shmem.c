@@ -29,6 +29,13 @@
 #define RPMI_BASE_VERSION_MIN		RPMI_VERSION(1, 0)
 #define RPMI_RX_RETRY_DELAY_US		20
 
+/*
+ * Tokens of timed-out requests whose replies are stale.
+ * RPMI requests are handled synchronously, so a late reply is
+ * bounded in time; 8 entries cover most cases.
+ */
+#define SMQ_STALE_MAX			8
+
 /**************** RPMI Transport Structures and Macros ***********/
 
 #define GET_SERVICEGROUP_ID(msg)		\
@@ -121,6 +128,8 @@ struct smq_queue_ctx {
 	volatile uint8_t *buffer;
 	/* Name of the queue */
 	char name[RPMI_NAME_CHARS_MAX];
+	u16 stale[SMQ_STALE_MAX];
+	u32 n_stale;
 };
 
 struct rpmi_srvgrp_chan {
@@ -216,6 +225,21 @@ static bool __smq_queue_empty(struct smq_queue_ctx *qctx)
 		le32_to_cpu(*qctx->tailptr)) ? true : false;
 }
 
+/* Check if token is in stale list and remove it if found */
+static bool __smq_take_stale(struct smq_queue_ctx *qctx, u16 token)
+{
+	u32 i;
+
+	for (i = 0; i < qctx->n_stale; i++) {
+		if (qctx->stale[i] == token) {
+			/* Found stale token - remove by overwriting with tail */
+			qctx->stale[i] = qctx->stale[--qctx->n_stale];
+			return true;
+		}
+	}
+	return false;
+}
+
 static int __smq_rx(struct smq_queue_ctx *qctx, u32 slot_size,
 		    u32 service_group_id, struct mbox_xfer *xfer)
 {
@@ -244,6 +268,21 @@ static int __smq_rx(struct smq_queue_ctx *qctx, u32 slot_size,
 	/* Get the head/read index and tail/write index */
 	headidx = le32_to_cpu(*qctx->headptr);
 	tailidx = le32_to_cpu(*qctx->tailptr);
+
+	/* Drop replies left behind by requests that already timed out */
+	while (headidx != tailidx) {
+		src = (void *)qctx->buffer + (headidx * slot_size);
+		csi_dcache_invalid_range((uintptr_t)src,
+					 sizeof(struct rpmi_message_header));
+		if (!__smq_take_stale(qctx, GET_TOKEN(src)))
+			break;
+		headidx = (headidx + 1) % qctx->num_slots;
+		*qctx->headptr = cpu_to_le32(headidx);
+		__DCACHE_CIPA((uintptr_t)qctx->headptr);
+		smp_wmb();
+	}
+	if (headidx == tailidx)
+		return SBI_ENOENT;
 
 	/*
 	 * Compute msgidn expected in the incoming message
@@ -388,6 +427,7 @@ static int smq_rx(struct rpmi_shmem_mbox_controller *mctl,
 	int ret;
 	unsigned long rxretry = 0, max_rxretry;
 	struct smq_queue_ctx *qctx;
+	struct rpmi_message_args *args = xfer->args;
 
 	if (mctl->queue_count < queue_id) {
 		sbi_printf("%s: invalid queue_id or service_group_id\n",
@@ -417,6 +457,17 @@ static int smq_rx(struct rpmi_shmem_mbox_controller *mctl,
 		rpmi_wait_usecs(mctl, RPMI_RX_RETRY_DELAY_US);
 		rxretry += 1;
 	} while (rxretry < max_rxretry);
+
+	/*
+	 * No way to un-send the request: remember its token so the late
+	 * reply is dropped instead of matching a wrapped-around sequence.
+	 */
+	if (!(args->flags & RPMI_MSG_FLAGS_NO_RX_TOKEN)) {
+		spin_lock(&qctx->queue_lock);
+		if (qctx->n_stale < SMQ_STALE_MAX)
+			qctx->stale[qctx->n_stale++] = (u16)xfer->seq;
+		spin_unlock(&qctx->queue_lock);
+	}
 
 	return SBI_ETIMEDOUT;
 }
