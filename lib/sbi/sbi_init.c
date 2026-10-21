@@ -43,6 +43,9 @@
 	"        | |\n"                                     \
 	"        |_|\n\n"
 
+/* Other domains must not enter S-mode while the shared FDT is changing. */
+static unsigned long coldboot_final_complete;
+
 static void sbi_boot_print_banner(struct sbi_scratch *scratch)
 {
 	if (scratch->options & SBI_SCRATCH_NO_BOOT_PRINTS)
@@ -363,6 +366,8 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
 		sbi_hart_hang();
 	}
 
+	__smp_store_release(&coldboot_final_complete, 1);
+
 	sbi_boot_print_general(scratch);
 
 	sbi_boot_print_domains(scratch);
@@ -460,6 +465,9 @@ static void __noreturn init_warm_startup(struct sbi_scratch *scratch,
 
 	count = sbi_scratch_offset_ptr(scratch, init_count_offset);
 	(*count)++;
+
+	while (!__smp_load_acquire(&coldboot_final_complete))
+		cpu_relax();
 
 	sbi_hsm_hart_start_finish(scratch, hartid);
 }
