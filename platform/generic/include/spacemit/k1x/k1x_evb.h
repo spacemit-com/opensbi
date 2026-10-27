@@ -67,6 +67,27 @@
 #define REGISTER_PRESERVATION_BASE	(0xD4282000)
 #define REGISTER_PRESERVATION_SIZE	(4096)
 
+#define DDRC_REGISTERS_PRESERVATION_BASE	(0xC0000000)
+#define DDRC_REGISTERS_PRESERVATION_SIZE	(0x100000)
+
+/*
+ * Specific DDRC registers accessible to S-mode via M-mode emulation.
+ * Only these ranges are proxied; all other DDRC addresses fault.
+ */
+/* MC_CONTROL_0: data width and burst length */
+#define DDRC_MC_CONTROL_0_PADDR		(DDRC_REGISTERS_PRESERVATION_BASE + 0x044)
+/* Performance counter config regs (CONF0 + CONF1 are contiguous) */
+#define DDRC_PERF_CNT_CONF0_PADDR	(DDRC_REGISTERS_PRESERVATION_BASE + 0x100)
+#define DDRC_PERF_CNT_CONF_SIZE		(2 * sizeof(u32))
+/* Performance counter global control */
+#define DDRC_PERF_CNT_CTRL_PADDR	(DDRC_REGISTERS_PRESERVATION_BASE + 0x10c)
+/* Performance counter value regs: 7 x 4 bytes starting at 0x110 */
+#define DDRC_PERF_CNT_DATA_PADDR	(DDRC_REGISTERS_PRESERVATION_BASE + 0x110)
+#define DDRC_PERF_CNT_DATA_SIZE		(7 * sizeof(u32))
+/* AXI bandwidth monitor (base address from DTS: spacemit,ddraxi-mon) */
+#define DDRC_AXI_MON_PADDR		(0xC0058500UL)
+#define DDRC_AXI_MON_SIZE		(0x80)
+
 /***************************mailbox***************************/
 #define SCMI_MAILBOX_SHARE_MEM		(0x2f902080)
 #define PLAT_MAILBOX_REG_BASE		(0x2f824000)
