@@ -12,6 +12,7 @@ if FDT_CPPC
 config FDT_CPPC_RPMI
 	bool "FDT RPMI CPPC driver"
 	depends on FDT_MAILBOX && RPMI_MAILBOX
+	depends on !SPACEMIT_K3_CPPC_RPMI
 	default n
 
 endif

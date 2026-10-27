@@ -92,5 +92,6 @@ endif
 
 source "$(OPENSBI_SRC_DIR)/platform/generic/andes/Kconfig"
 source "$(OPENSBI_SRC_DIR)/platform/generic/thead/Kconfig"
+source "$(OPENSBI_SRC_DIR)/platform/generic/spacemit/Kconfig"
 
 endif
