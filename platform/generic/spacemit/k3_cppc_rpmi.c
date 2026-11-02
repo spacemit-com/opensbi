@@ -22,25 +22,33 @@
 #include <sbi_utils/mailbox/fdt_mailbox.h>
 #include <sbi_utils/mailbox/rpmi_mailbox.h>
 
-#define K3_CPPC_REF_PERF_MHZ		2200UL
+#define K3_CPPC_X100_REF_PERF_MHZ		2200UL
+#define K3_CPPC_A100_REF_PERF_MHZ		1800UL
 #define K3_CPPC_HZ_PER_MHZ		1000000UL
 
 #define K3_APMU_BASE			0xd4282800UL
 #define K3_APBS_PLL3_SWCR1		0xd4090124UL
 #define K3_APBS_PLL4_SWCR1		0xd4090130UL
+#define K3_APBS_PLL5_SWCR1		0xd409013cUL
+#define K3_APBS_PLL8_SWCR1		0xd4090180UL
 
 #define K3_CPPC_HARTS_PER_CLUSTER	4
-#define K3_CPPC_MAX_HARTS		8
+#define K3_CPPC_MAX_HARTS		16
+#define K3_CPPC_X100_HARTS		8
 
 static const ulong k3_cppc_core_clk_ctrl[K3_CPPC_MAX_HARTS /
 					 K3_CPPC_HARTS_PER_CLUSTER] = {
 	K3_APMU_BASE + 0x38c,	/* cluster 0 */
 	K3_APMU_BASE + 0x390,	/* cluster 1 */
+	K3_APMU_BASE + 0x394,	/* cluster 2 */
+	K3_APMU_BASE + 0x208,	/* cluster 3 */
 };
 
-static const ulong k3_cppc_pll_swcr1[2] = {
+static const ulong k3_cppc_pll_swcr1[] = {
 	K3_APBS_PLL3_SWCR1,
 	K3_APBS_PLL4_SWCR1,
+	K3_APBS_PLL5_SWCR1,
+	K3_APBS_PLL8_SWCR1,
 };
 
 static const u64 k3_cppc_fixed_parent[7] = {
@@ -129,9 +137,9 @@ static u32 k3_cppc_cur_cpu_freq_mhz(void)
 	if (src <= 6) {
 		rate = k3_cppc_fixed_parent[src];
 	} else {
-		pll = 0;
-		if (cluster == 1 && !(reg & BIT(13)))
-			pll = 1;
+		pll = cluster & ~1U;
+		if ((cluster & 1) && !(reg & BIT(13)))
+			pll++;
 
 		rate = k3_cppc_pll_rate(pll);
 	}
@@ -244,7 +252,7 @@ static int k3_rpmi_cppc_read(unsigned long reg, u64 *val)
 	struct rpmi_cppc_read_reg_req req;
 	struct rpmi_cppc_read_reg_resp resp;
 	struct k3_rpmi_cppc *cppc;
-	u32 hartid, freq_mhz;
+	u32 hartid, freq_mhz, ref_perf_mhz;
 	u64 now;
 
 	switch (reg) {
@@ -258,9 +266,11 @@ static int k3_rpmi_cppc_read(unsigned long reg, u64 *val)
 			return SBI_EFAIL;
 
 		now = csr_read(CSR_TIME);
+		ref_perf_mhz = hartid < K3_CPPC_X100_HARTS ?
+			K3_CPPC_X100_REF_PERF_MHZ : K3_CPPC_A100_REF_PERF_MHZ;
 		k3_cppc_delivered_acc[hartid] +=
 			(now - k3_cppc_delivered_last_time[hartid]) *
-					freq_mhz / K3_CPPC_REF_PERF_MHZ;
+					freq_mhz / ref_perf_mhz;
 		k3_cppc_delivered_last_time[hartid] = now;
 		*val = k3_cppc_delivered_acc[hartid];
 		return SBI_SUCCESS;
