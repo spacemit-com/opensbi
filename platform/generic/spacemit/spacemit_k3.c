@@ -98,6 +98,52 @@ void boot_entry_dummy(unsigned long sc)
 
 #define CPU_TO_CLUSTER(cpu)    ((cpu) / PLATFORM_MAX_CPUS_PER_CLUSTER)
 
+static int spacemit_k3_deny_unimplemented_ddr(const void *fdt)
+{
+	uint64_t addr, size, ddr_end = 0;
+	int off = -1, index, rc;
+
+	while ((off = fdt_node_offset_by_prop_value(fdt, off, "device_type",
+						    "memory", sizeof("memory"))) >= 0) {
+		for (index = 0; ; index++) {
+			/*
+			 * fdt_get_node_addr_size() returns 0 without writing
+			 * @addr when fdt_translate_address() fails, so use a
+			 * sentinel to tell a failed translation from a stale
+			 * value left by the previous reg entry.
+			 */
+			addr = ~0ULL;
+			size = 0;
+			rc = fdt_get_node_addr_size(fdt, off, index,
+						    &addr, &size);
+			if (rc < 0)
+				break;
+			if (addr == ~0ULL)
+				return SBI_ENOENT;
+			if (!size)
+				continue;
+			/* Reject a reg entry that wraps the 64-bit space */
+			if (addr > ~0ULL - size)
+				return SBI_EINVAL;
+			if (addr + size > ddr_end)
+				ddr_end = addr + size;
+		}
+	}
+
+	/* Only a full walk over an intact FDT may drive the deny range */
+	if (off != -FDT_ERR_NOTFOUND || !ddr_end)
+		return SBI_ENOENT;
+
+	if (ddr_end <= DDRC_RANGE_BASE ||
+	    ddr_end >= DDRC_RANGE_END)
+		return 0;
+
+	return sbi_domain_root_add_memrange(ddr_end,
+					    DDRC_RANGE_END - ddr_end,
+					    DDRC_DENY_ALIGN,
+					    SBI_DOMAIN_MEMREGION_ENF_PERMISSIONS);
+}
+
 static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct fdt_match *match)
 {
 	int i, rc;
@@ -203,6 +249,14 @@ static int spacemit_k3_early_init(bool cold_boot, const void *fdt, const struct 
 
 		rc = sbi_domain_root_add_memrange(REGISTER_PRESERVATION_BASE, REGISTER_PRESERVATION_SIZE, PAGE_SIZE,
 						  SBI_DOMAIN_MEMREGION_M_RWX);
+		if (rc)
+			return rc;
+
+		/*
+		 * Deny S/U access to the unimplemented part of the DDRC
+		 * range, using the installed memory size from the FDT.
+		 */
+		rc = spacemit_k3_deny_unimplemented_ddr(fdt);
 		if (rc)
 			return rc;
 	} else {
