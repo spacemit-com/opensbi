@@ -13,6 +13,8 @@
 #define IPRF		(_UL(1) << 16)
 /*Enable the TLB prefetch function of L2Cache */
 #define TPRF		(_UL(1) << 18)
+/*Enable the ECC function of L2Cache */
+#define L2S_ECC		(_UL(1) << 8)
 
 #define CSR_ML2HINT 0x7F7
 

@@ -284,6 +284,25 @@ static bool spacemit_k3_cold_boot_allowed(u32 hartid, const struct fdt_match *ma
 	/* enable core snoop ,iprf and tprf*/
 	csr_set(CSR_ML2SETUP, 1 << (hartid % PLATFORM_MAX_CPUS_PER_CLUSTER) | IPRF | TPRF);
 
+	/*
+	 * Enable the L2 cache ECC of the X100 cores.
+	 *
+	 * The L1 cache ECC (MSETUP.ECCE, bit 16) is already enabled by the
+	 * 0x10073 value that firmware/fw_base.S writes to MSETUP on both the
+	 * cold and the warm boot path. The L2 cache ECC bit is lost there,
+	 * because the same code clears ML2SETUP to zero and then writes back
+	 * only the core snoop bit.
+	 *
+	 * Writing this from the SPL instead would not survive: fw_base.S
+	 * zeroes ML2SETUP again on entry, so the enable has to happen here,
+	 * after that point. This hook runs on every HART on both the cold and
+	 * the warm boot path, so one write covers all of them.
+	 *
+	 * Only the X100 cores have cache ECC, so leave the A100 cores alone.
+	 */
+	if (hartid < 8)
+		csr_set(CSR_ML2SETUP, L2S_ECC);
+
 	if (hartid >= 8) {
 		/* Set the vector load instructions to bypass L1 cache,only cached in the L2 cache */
 		csr_set(CSR_PERF_CTRL, VEC_L1BYPASS);
